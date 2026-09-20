@@ -171,7 +171,7 @@ Security reports: see [SECURITY.md](SECURITY.md). Do not open a public issue for
 
 ## License
 
-GPL-2.0-or-later — required for Blender add-ons. See [LICENSE](LICENSE).
+GPL-3.0-or-later — required for Blender add-ons. See [LICENSE](LICENSE).
 
 Copyright © 2026 [Vassbrekke AS](https://www.vassbrekke.no).
 

@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "polyassetvault"
-version = "0.3.7"
+version = "0.3.8"
 name = "PolyAssetVault"
 tagline = "Browse, buy, import, and list assets on PolyAssetVault"
 maintainer = "Vassbrekke AS <contact@vassbrekke.no>"
@@ -9,5 +9,5 @@ type = "add-on"
 website = "https://polyassetvault.com"
 tags = ["Import-Export", "Pipeline"]
 blender_version_min = "4.2.0"
-license = ["SPDX:GPL-2.0-or-later"]
+license = ["SPDX:GPL-3.0-or-later"]
 copyright = ["2026 Vassbrekke AS"]
