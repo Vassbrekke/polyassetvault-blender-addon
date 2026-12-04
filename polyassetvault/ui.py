@@ -40,9 +40,15 @@ class PAV_PT_main(Panel):
             box.label(text=state.account_name or "Signed in", icon="USER")
             if state.account_type:
                 box.label(text=f"Role: {state.account_type}")
-            box.label(
-                text="Payouts connected" if state.stripe_connected else "Connect Stripe on the website to sell"
-            )
+            if state.account_loaded and not state.creator_access:
+                if state.creator_request_status == "pending":
+                    box.label(text="Creator application pending approval")
+                else:
+                    box.label(text="Apply to become a creator on the website to list")
+            else:
+                box.label(
+                    text="Payouts connected" if state.stripe_connected else "Connect Stripe on the website to sell"
+                )
             row = box.row(align=True)
             row.operator("pav.refresh_account", icon="FILE_REFRESH")
             row.operator("pav.logout", icon="QUIT")
@@ -153,6 +159,15 @@ class PAV_PT_main(Panel):
             layout.label(text="Sign in on the Account tab first.")
             return
         state = context.window_manager.pav
+        if state.account_loaded and not state.creator_access:
+            notice = layout.box()
+            if state.creator_request_status == "pending":
+                notice.label(text="Creator application pending approval.", icon="INFO")
+            else:
+                notice.label(text="Creator access required to list assets.", icon="ERROR")
+            row = notice.row(align=True)
+            row.operator("pav.refresh_account", icon="FILE_REFRESH")
+            row.operator("pav.open_dashboard", icon="URL")
         thumb = layout.box()
         thumb.label(text="Thumbnail")
         from . import thumbs
@@ -230,7 +245,9 @@ class PAV_PT_main(Panel):
         col.prop(state, "listing_pbr")
         col.prop(state, "listing_engine")
         col.prop(state, "listing_scope")
-        layout.operator("pav.list_asset", icon="EXPORT")
+        upload = layout.row()
+        upload.enabled = (not state.account_loaded) or bool(state.creator_access)
+        upload.operator("pav.list_asset", icon="EXPORT")
         layout.separator()
         layout.operator("pav.refresh_mine", icon="FILE_REFRESH")
         layout.template_list(

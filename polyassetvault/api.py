@@ -15,7 +15,7 @@ import urllib.request
 import zipfile
 from typing import Any, Iterable, Mapping, Optional
 
-ADDON_VERSION = "0.3.8"
+ADDON_VERSION = "0.3.9"
 USER_AGENT = f"PolyAssetVault-Blender/{ADDON_VERSION}"
 DEFAULT_TIMEOUT = 30
 TRANSFER_TIMEOUT = 300
@@ -535,6 +535,63 @@ def listing_blurb(meta: Mapping[str, Any], title: str) -> tuple[str, str]:
     lines.append(software)
     description = "\n".join(line for line in lines if line is not None).strip()
     return short[:500], description[:10000]
+
+
+def _has_active_role(roles: Any, role_type: str) -> bool:
+    if not isinstance(roles, list):
+        return False
+    target = role_type.strip().lower()
+    for role in roles:
+        if (
+            isinstance(role, Mapping)
+            and str(role.get("type") or "").strip().lower() == target
+            and role.get("isActive") is not False
+        ):
+            return True
+    return False
+
+
+def creator_request_status(me: Optional[Mapping[str, Any]]) -> str:
+    if not isinstance(me, Mapping):
+        return ""
+    req = me.get("creatorRequest")
+    raw = me.get("creatorRequestStatus") or (req.get("status") if isinstance(req, Mapping) else "") or ""
+    return str(raw).strip().lower()
+
+
+def has_creator_access(me: Optional[Mapping[str, Any]]) -> bool:
+    """Match the backend creator capability check (server still enforces 403)."""
+    if not isinstance(me, Mapping) or me.get("isSuspended"):
+        return False
+    if isinstance(me.get("isCreator"), bool):
+        return me["isCreator"]
+    if isinstance(me.get("canSell"), bool):
+        return me["canSell"]
+    user_type = str(me.get("userType") or "").strip().lower()
+    roles = me.get("roles")
+    if user_type == "admin" or _has_active_role(roles, "admin"):
+        return True
+    if _has_active_role(roles, "creator"):
+        return True
+    req_status = creator_request_status(me)
+    if isinstance(roles, list) and len(roles) > 0:
+        return user_type == "creator" and req_status == "approved"
+    if req_status == "approved":
+        return True
+    if user_type == "creator" and req_status not in ("pending", "rejected"):
+        return True
+    return False
+
+
+def listing_creator_error(me: Optional[Mapping[str, Any]]) -> str:
+    """Reject listing uploads unless the account has creator access. Empty string if OK."""
+    if has_creator_access(me):
+        return ""
+    if isinstance(me, Mapping) and me.get("isSuspended"):
+        return "Account is suspended. Contact support for assistance."
+    if creator_request_status(me) == "pending":
+        return "Your creator application is pending approval. Only approved creators can list assets."
+    return "Creator access required. Apply to become a creator on polyassetvault.com to list assets."
 
 
 def listing_price_error(price, *, stripe_connected: bool) -> str:
@@ -1488,6 +1545,10 @@ def find_cached_asset(cache_dir: str) -> Optional[str]:
 
 def product_page_url(site_url: str, product_id: str) -> str:
     return join_url(resolve_public_origin(site_url), f"/product/{path_segment(product_id)}")
+
+
+def dashboard_page_url(site_url: str) -> str:
+    return join_url(resolve_public_origin(site_url), "/dashboard")
 
 
 def login_page_url(site_url: str, port: int, state: str) -> str:

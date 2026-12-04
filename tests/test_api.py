@@ -582,6 +582,86 @@ class ApiTests(unittest.TestCase):
             api.safe_extract_zip(str(zip_path), str(dest))
             self.assertEqual((dest / "folder" / "model.blend").read_bytes(), b"BLEND")
 
+    def test_creator_access_rules(self):
+        cases = [
+            ("none", None, False),
+            ("buyer", {"userType": "buyer", "creatorRequestStatus": "none"}, False),
+            ("user-pending", {"userType": "user", "creatorRequestStatus": "pending"}, False),
+            ("user-rejected", {"userType": "user", "creatorRequestStatus": "rejected"}, False),
+            (
+                "type-without-role",
+                {"userType": "creator", "roles": [{"type": "buyer", "isActive": True}], "creatorRequestStatus": "pending"},
+                False,
+            ),
+            (
+                "creator-pending-no-roles",
+                {"userType": "creator", "creatorRequestStatus": "pending"},
+                False,
+            ),
+            (
+                "creator-rejected-no-roles",
+                {"userType": "creator", "creatorRequestStatus": "rejected"},
+                False,
+            ),
+            (
+                "suspended-creator",
+                {
+                    "userType": "creator",
+                    "isSuspended": True,
+                    "roles": [{"type": "creator", "isActive": True}],
+                    "creatorRequestStatus": "approved",
+                },
+                False,
+            ),
+            ("explicit-false", {"userType": "creator", "isCreator": False}, False),
+            ("can-sell-false", {"userType": "creator", "canSell": False}, False),
+            ("approved-creator", {"userType": "creator", "creatorRequestStatus": "approved"}, True),
+            ("legacy-creator", {"userType": "creator", "creatorRequestStatus": "none"}, True),
+            ("buyer-view-approved", {"userType": "buyer", "creatorRequestStatus": "approved"}, True),
+            (
+                "active-creator-role",
+                {"userType": "buyer", "roles": [{"type": "creator", "isActive": True}]},
+                True,
+            ),
+            ("admin", {"userType": "admin", "creatorRequestStatus": "none"}, True),
+        ]
+        for label, payload, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(api.has_creator_access(payload), expected)
+
+    def test_listing_creator_error_messages(self):
+        self.assertEqual(
+            api.listing_creator_error({"userType": "creator", "creatorRequestStatus": "approved"}),
+            "",
+        )
+        self.assertIn(
+            "pending",
+            api.listing_creator_error({"userType": "buyer", "creatorRequestStatus": "pending"}).lower(),
+        )
+        self.assertIn(
+            "creator access",
+            api.listing_creator_error({"userType": "buyer", "creatorRequestStatus": "none"}).lower(),
+        )
+        self.assertIn(
+            "suspended",
+            api.listing_creator_error({"userType": "creator", "isSuspended": True}).lower(),
+        )
+
+    def test_dashboard_page_url_rewrites_loopback(self):
+        old = os.environ.pop("POLYASSETVAULT_DEV", None)
+        try:
+            self.assertEqual(
+                api.dashboard_page_url("http://localhost:3000"),
+                "https://polyassetvault.com/dashboard",
+            )
+            self.assertEqual(
+                api.dashboard_page_url("https://polyassetvault.com"),
+                "https://polyassetvault.com/dashboard",
+            )
+        finally:
+            if old is not None:
+                os.environ["POLYASSETVAULT_DEV"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

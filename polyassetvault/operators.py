@@ -27,12 +27,16 @@ from .api import (
     category_enum_id,
     category_enum_items,
     collect_tags,
+    creator_request_status,
+    dashboard_page_url,
     download_github_release_zip,
     fetch_github_latest_release,
     find_cached_asset,
+    has_creator_access,
     is_newer_version,
     is_png_file,
     is_glb_file,
+    listing_creator_error,
     listing_file_paths,
     listing_price_error,
     login_page_url,
@@ -398,6 +402,9 @@ class PAV_PG_state(PropertyGroup):
     status_message: StringProperty(name="Status", default="")
     account_name: StringProperty(default="")
     account_type: StringProperty(default="")
+    account_loaded: BoolProperty(default=False)
+    creator_access: BoolProperty(default=False)
+    creator_request_status: StringProperty(default="")
     stripe_connected: BoolProperty(default=False, update=_on_stripe_connected)
     update_latest: StringProperty(default="")
     import_mode: EnumProperty(
@@ -557,10 +564,22 @@ class PAV_OT_logout(Operator):
         wm.pav_mine.clear()
         wm.pav.account_name = ""
         wm.pav.account_type = ""
+        wm.pav.account_loaded = False
+        wm.pav.creator_access = False
+        wm.pav.creator_request_status = ""
         wm.pav.stripe_connected = False
         wm.pav.status_message = "Signed out"
         self.report({"INFO"}, "Signed out.")
         return {"FINISHED"}
+
+
+def _apply_account_state(state, me) -> None:
+    state.account_name = me.get("displayName") or me.get("username") or state.account_name
+    state.account_type = me.get("userType") or state.account_type
+    state.creator_request_status = creator_request_status(me)
+    state.creator_access = has_creator_access(me)
+    state.stripe_connected = bool(me.get("stripeConnected"))
+    state.account_loaded = True
 
 
 class PAV_OT_refresh_account(Operator):
@@ -568,16 +587,32 @@ class PAV_OT_refresh_account(Operator):
     bl_label = "Refresh account"
 
     def execute(self, context):
+        state = context.window_manager.pav
         try:
             me = _client(context).me()
         except AddonAPIError as exc:
+            if exc.status == 403:
+                state.creator_access = False
+                state.account_loaded = True
             _report_api(self, exc)
             return {"CANCELLED"}
-        state = context.window_manager.pav
-        state.account_name = me.get("displayName") or me.get("username") or ""
-        state.account_type = me.get("userType") or ""
-        state.stripe_connected = bool(me.get("stripeConnected"))
+        _apply_account_state(state, me)
         state.status_message = f"Signed in as {state.account_name}"
+        return {"FINISHED"}
+
+
+class PAV_OT_open_dashboard(Operator):
+    bl_idname = "pav.open_dashboard"
+    bl_label = "Open website"
+    bl_description = "Open your PolyAssetVault dashboard in the browser"
+
+    def execute(self, context):
+        try:
+            url = dashboard_page_url(get_prefs(context).site_url)
+        except AddonAPIError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        webbrowser.open(url)
         return {"FINISHED"}
 
 
@@ -968,7 +1003,6 @@ class PAV_OT_list_asset(Operator):
         if not title:
             return "Give the listing a title."
         price = float(state.listing_price or 0)
-        stripe_connected = bool(state.stripe_connected)
         try:
             me = _client(context).me()
         except AddonAPIError as exc:
@@ -978,14 +1012,17 @@ class PAV_OT_list_asset(Operator):
                 except Exception:
                     pass
                 return "Session expired. Sign in again."
-            if price > 0:
-                return "Could not confirm payouts. Connect Stripe on the website, or list as free (0)."
+            if exc.status == 403:
+                state.creator_access = False
+                state.account_loaded = True
+                return exc.message or "Creator access required."
+            return "Could not verify account permissions. Refresh your account and try again."
         else:
-            stripe_connected = bool(me.get("stripeConnected"))
-            state.account_name = me.get("displayName") or me.get("username") or state.account_name
-            state.account_type = me.get("userType") or state.account_type
-            state.stripe_connected = stripe_connected
-        err = listing_price_error(price, stripe_connected=stripe_connected)
+            _apply_account_state(state, me)
+        err = listing_creator_error(me)
+        if err:
+            return err
+        err = listing_price_error(price, stripe_connected=bool(state.stripe_connected))
         if err:
             return err
         if state.listing_scope == "SELECTED" and not context.selected_objects:
@@ -1645,6 +1682,7 @@ CLASSES = (
     PAV_OT_login,
     PAV_OT_logout,
     PAV_OT_refresh_account,
+    PAV_OT_open_dashboard,
     PAV_OT_browse,
     PAV_OT_refresh_library,
     PAV_OT_refresh_mine,
