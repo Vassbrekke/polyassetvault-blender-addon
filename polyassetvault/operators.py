@@ -1617,28 +1617,80 @@ class PAV_OT_save_prefs(Operator):
         return {"FINISHED"}
 
 
-def _install_release_zip(filepath: str) -> None:
+_update_pending = False
+
+
+def _extension_repo_name() -> str:
+    parts = (__package__ or "").split(".")
+    if len(parts) >= 3 and parts[0] == "bl_ext" and parts[1]:
+        return parts[1]
     try:
-        bpy.ops.extensions.package_install_files(
-            filepath=filepath,
-            repo="user_default",
-            enable_on_install=True,
-            overwrite=True,
-        )
-        return
-    except TypeError:
+        for repo in bpy.context.preferences.extensions.repos:
+            if getattr(repo, "enabled", True) and not getattr(repo, "use_remote_url", False):
+                if getattr(repo, "module", ""):
+                    return repo.module
+    except Exception:
+        pass
+    return "user_default"
+
+
+def _install_release_zip(filepath: str) -> None:
+    ext_ops = getattr(bpy.ops, "extensions", None)
+    install_files = getattr(ext_ops, "package_install_files", None)
+    if install_files is not None:
         try:
-            bpy.ops.extensions.package_install_files(
+            res = install_files(
+                "EXEC_DEFAULT",
+                filepath=filepath,
+                repo=_extension_repo_name(),
+                enable_on_install=True,
+                overwrite=True,
+            )
+        except TypeError:
+            res = install_files(
+                "EXEC_DEFAULT",
                 filepath=filepath,
                 enable_on_install=True,
                 overwrite=True,
             )
+        if res and "FINISHED" in res:
             return
-        except Exception:
-            pass
+        raise RuntimeError(f"Extension install did not finish ({res})")
+    bpy.ops.preferences.addon_install("EXEC_DEFAULT", filepath=filepath, overwrite=True)
+
+
+def _set_post_update_status(message: str) -> None:
+    try:
+        wm = getattr(bpy.context, "window_manager", None)
+        state = getattr(wm, "pav", None)
+        if state is not None:
+            state.status_message = message
+        if wm is not None:
+            for window in wm.windows:
+                for area in window.screen.areas:
+                    if area.type in {"VIEW_3D", "PREFERENCES"}:
+                        area.tag_redraw()
     except Exception:
         pass
-    bpy.ops.preferences.addon_install(filepath=filepath, overwrite=True)
+
+
+def _finish_deferred_update(zip_path: str, tmp_dir: str, version: str):
+    global _update_pending
+    error = None
+    try:
+        _install_release_zip(zip_path)
+    except Exception as exc:
+        error = exc
+    finally:
+        _update_pending = False
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    if error is not None:
+        _set_post_update_status(
+            f"Could not install {version} ({error}). Download from GitHub Releases and use Install from Disk."
+        )
+    else:
+        _set_post_update_status(f"Installed {version}. Restart Blender.")
+    return None
 
 
 class PAV_OT_check_update(Operator):
@@ -1670,6 +1722,10 @@ class PAV_OT_install_update(Operator):
     bl_description = "Download the latest official zip from GitHub and install it over this addon"
 
     def execute(self, context):
+        global _update_pending
+        if _update_pending:
+            self.report({"INFO"}, "Update install already in progress.")
+            return {"CANCELLED"}
         try:
             release = fetch_github_latest_release()
         except AddonAPIError as exc:
@@ -1686,20 +1742,35 @@ class PAV_OT_install_update(Operator):
         zip_path = os.path.join(tmp, f"polyassetvault-{version}.zip")
         try:
             download_github_release_zip(version, zip_path)
-            _install_release_zip(zip_path)
         except AddonAPIError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         except Exception as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
             self.report(
                 {"ERROR"},
-                f"Could not install the zip automatically ({exc}). Download it from GitHub Releases and use Install from Disk.",
+                f"Could not download the update zip ({exc}). Download it from GitHub Releases and use Install from Disk.",
             )
             return {"CANCELLED"}
-        finally:
+        _update_pending = True
+        state.status_message = f"Installing {version}…"
+        try:
+            # Defer self-install past operator return so unregister() does not
+            # free this operator or WindowManager.pav while execute() is active.
+            bpy.app.timers.register(
+                lambda: _finish_deferred_update(zip_path, tmp, version),
+                first_interval=0.05,
+            )
+        except Exception as exc:
+            _update_pending = False
             shutil.rmtree(tmp, ignore_errors=True)
-        state.status_message = f"Installed {version}. Restart Blender."
-        self.report({"INFO"}, f"Installed {version}. Restart Blender to finish the update.")
+            self.report(
+                {"ERROR"},
+                f"Could not schedule the update ({exc}). Download it from GitHub Releases and use Install from Disk.",
+            )
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Installing {version}…")
         return {"FINISHED"}
 
 

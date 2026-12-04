@@ -465,6 +465,30 @@ class ApiTests(unittest.TestCase):
                 )
             self.assertFalse(api.addon_zip_is_valid(str(bad), "0.3.6"))
 
+    def test_install_update_defers_self_reinstall(self):
+        import ast
+
+        tree = ast.parse((ROOT / "operators.py").read_text(encoding="utf-8"))
+        install_cls = next(
+            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PAV_OT_install_update"
+        )
+        execute_fn = next(
+            node for node in install_cls.body if isinstance(node, ast.FunctionDef) and node.name == "execute"
+        )
+        called_names = [
+            node.func.id
+            for node in ast.walk(execute_fn)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        ]
+        called_attrs = [
+            node.func.attr
+            for node in ast.walk(execute_fn)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        ]
+        self.assertNotIn("_install_release_zip", called_names)
+        self.assertIn("_finish_deferred_update", called_names)
+        self.assertIn("register", called_attrs)
+
     def test_catalog_definition_text(self):
         text = api.catalog_definition_text()
         self.assertIn("VERSION 1", text)
