@@ -10,6 +10,7 @@ import threading
 import webbrowser
 
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import FileHandler, Menu, Operator, OperatorFileListElement, PropertyGroup, UIList
 from bpy_extras.io_utils import ImportHelper
@@ -26,6 +27,7 @@ from .api import (
     category_api_slug,
     category_enum_id,
     category_enum_items,
+    clear_library_cache,
     collect_tags,
     creator_request_status,
     dashboard_page_url,
@@ -39,13 +41,16 @@ from .api import (
     listing_creator_error,
     listing_file_paths,
     listing_price_error,
+    load_library_cache,
     login_page_url,
     normalize_tags,
     pbr_workflow_api,
+    preview_file,
     product_cache_dir,
     product_page_url,
     resolve_public_origin,
     safe_extract_zip,
+    save_library_cache,
     texture_resolution_api,
     validate_base_url,
 )
@@ -118,32 +123,104 @@ def _resolve_download_dir(context) -> str:
     return library_root(context)
 
 
+_RENDERABLE_TYPES = {
+    "MESH",
+    "CURVE",
+    "SURFACE",
+    "META",
+    "FONT",
+    "VOLUME",
+    "GPENCIL",
+    "GREASEPENCIL",
+}
+
+
+def _editable_target_collection():
+    col = getattr(bpy.context, "collection", None)
+    if col is not None and getattr(col, "library", None) is None:
+        return col
+    return bpy.context.scene.collection
+
+
+def _ensure_imported_renderable(objects) -> None:
+    renderable = [
+        obj
+        for obj in objects
+        if getattr(obj, "type", "") in _RENDERABLE_TYPES and getattr(obj, "library", None) is None
+    ]
+    if renderable and all(getattr(obj, "hide_render", False) for obj in renderable):
+        for obj in renderable:
+            try:
+                obj.hide_render = False
+            except Exception:
+                pass
+
+
 def _import_blend(filepath: str, link: bool = False) -> list:
     imported_objects = []
     with bpy.data.libraries.load(filepath, link=link) as (data_from, data_to):
         data_to.objects = list(data_from.objects)
         data_to.collections = list(data_from.collections)
-    scene_col = bpy.context.collection
-    linked_collection = False
-    if data_to.collections:
-        for coll in data_to.collections:
-            if coll is None:
-                continue
+
+    scene_col = _editable_target_collection()
+    cols = [coll for coll in data_to.collections if coll is not None]
+    child_cols = set()
+    for coll in cols:
+        child_cols.update(getattr(coll, "children_recursive", ()))
+    top_cols = [coll for coll in cols if coll not in child_cols]
+
+    seen_objs = set()
+    if link:
+        for coll in top_cols:
+            inst = bpy.data.objects.new(coll.name, None)
+            inst.instance_type = "COLLECTION"
+            inst.instance_collection = coll
+            scene_col.objects.link(inst)
+            imported_objects.append(inst)
+            seen_objs.update(obj for obj in getattr(coll, "all_objects", ()) if obj is not None)
+        loose = [obj for obj in data_to.objects if obj is not None and obj not in seen_objs]
+        if loose:
+            stem = os.path.splitext(os.path.basename(filepath))[0] or "LinkedAsset"
+            wrap = bpy.data.collections.new(stem[:63])
+            for obj in loose:
+                try:
+                    wrap.objects.link(obj)
+                except RuntimeError:
+                    pass
+            inst = bpy.data.objects.new(stem[:63], None)
+            inst.instance_type = "COLLECTION"
+            inst.instance_collection = wrap
+            scene_col.objects.link(inst)
+            imported_objects.append(inst)
+        return imported_objects
+
+    for coll in top_cols:
+        try:
+            scene_col.children.link(coll)
+        except RuntimeError:
+            pass
+        for sub in [coll] + list(getattr(coll, "children_recursive", ())):
             try:
-                scene_col.children.link(coll)
-                linked_collection = True
-            except RuntimeError:
+                sub.hide_render = False
+                sub.hide_viewport = False
+            except Exception:
                 pass
-            imported_objects.extend([obj for obj in coll.objects if obj is not None])
-    if not linked_collection:
-        for obj in data_to.objects:
-            if obj is None:
-                continue
-            try:
-                scene_col.objects.link(obj)
+        for obj in getattr(coll, "all_objects", ()):
+            if obj is not None and obj not in seen_objs:
+                seen_objs.add(obj)
                 imported_objects.append(obj)
-            except RuntimeError:
-                pass
+
+    for obj in data_to.objects:
+        if obj is None or obj in seen_objs:
+            continue
+        try:
+            scene_col.objects.link(obj)
+        except RuntimeError:
+            pass
+        seen_objs.add(obj)
+        imported_objects.append(obj)
+
+    _ensure_imported_renderable(imported_objects)
     return imported_objects
 
 
@@ -180,24 +257,35 @@ def _place_objects(objects, location) -> None:
         from mathutils import Vector
     except ImportError:
         return
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
     imported = set(objects)
-    coords = [obj.matrix_world.translation.copy() for obj in objects]
+    roots = [obj for obj in objects if obj.parent not in imported] or list(objects)
+    coords = [obj.matrix_world.translation.copy() for obj in roots]
     if not coords:
         return
     center = sum(coords, Vector()) / len(coords)
     delta = Vector(location) - center
-    for obj in objects:
-        if obj.parent in imported:
+    for obj in roots:
+        if getattr(obj, "library", None) is not None:
             continue
         obj.location = obj.location + delta
     for obj in bpy.context.view_layer.objects:
-        obj.select_set(False)
+        try:
+            obj.select_set(False)
+        except RuntimeError:
+            pass
     for obj in objects:
         try:
             obj.select_set(True)
         except RuntimeError:
             pass
-    bpy.context.view_layer.objects.active = objects[0]
+    for obj in roots:
+        if obj.name in bpy.context.view_layer.objects:
+            bpy.context.view_layer.objects.active = obj
+            break
 
 
 def _region_under_mouse(context, event):
@@ -244,9 +332,140 @@ def _ensure_local_file(context, product_id: str) -> str:
 
 
 def _preview_path(context, product_id: str) -> str:
-    from .api import preview_file, product_cache_dir
-
     return preview_file(product_cache_dir(_resolve_download_dir(context), product_id))
+
+
+_bg_refresh_lock = threading.Lock()
+_bg_refresh_running = False
+
+
+def _download_missing_previews(client: AddonClient, root: str, products) -> bool:
+    downloaded = False
+    for product in products or []:
+        if not isinstance(product, dict):
+            continue
+        pid = str(product.get("productId") or "").strip()
+        thumb = str(product.get("thumbnail") or "").strip()
+        if not pid or not thumb:
+            continue
+        dest_dir = product_cache_dir(root, pid)
+        dest = preview_file(dest_dir)
+        if os.path.isfile(dest):
+            continue
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+            client.download_to(thumb, dest)
+            downloaded = True
+        except Exception:
+            continue
+    return downloaded
+
+
+def _hydrate_library_from_cache(context=None) -> int:
+    ctx = context or bpy.context
+    wm = getattr(ctx, "window_manager", None)
+    if wm is None or not hasattr(wm, "pav_library"):
+        return 0
+    if len(wm.pav_library) > 0:
+        return len(wm.pav_library)
+    try:
+        cached = load_library_cache(_resolve_download_dir(ctx))
+    except Exception:
+        return 0
+    if not cached:
+        return 0
+    _fill_products(wm.pav_library, cached, owned_default=True, wm=wm)
+    return len(wm.pav_library)
+
+
+def _start_background_library_refresh(context=None, *, force: bool = False) -> None:
+    global _bg_refresh_running
+    ctx = context or bpy.context
+    try:
+        prefs = get_prefs(ctx)
+        if not prefs.get_token():
+            return
+        client = _client(ctx)
+        root = _resolve_download_dir(ctx)
+        wm = ctx.window_manager
+        need_account = not bool(getattr(wm.pav, "account_loaded", False))
+        if not force and len(wm.pav_library) > 0 and not need_account:
+            return
+    except Exception:
+        return
+
+    with _bg_refresh_lock:
+        if _bg_refresh_running:
+            return
+        _bg_refresh_running = True
+
+    def worker():
+        global _bg_refresh_running
+        purchases = None
+        me = None
+        try:
+            data = client.purchases()
+            purchases = data.get("purchases") or []
+            save_library_cache(root, purchases)
+            _download_missing_previews(client, root, purchases)
+        except Exception:
+            purchases = None
+        if need_account:
+            try:
+                me = client.me()
+            except Exception:
+                me = None
+
+        def apply_on_main():
+            try:
+                wm_now = bpy.context.window_manager
+                if purchases is not None and hasattr(wm_now, "pav_library"):
+                    _fill_products(wm_now.pav_library, purchases, owned_default=True, wm=wm_now)
+                if isinstance(me, dict) and hasattr(wm_now, "pav"):
+                    _apply_account_state(wm_now.pav, me)
+                _redraw_view3d(bpy.context)
+            except Exception:
+                pass
+            return None
+
+        try:
+            bpy.app.timers.register(apply_on_main, first_interval=0.0)
+        except Exception:
+            pass
+        finally:
+            with _bg_refresh_lock:
+                _bg_refresh_running = False
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _bootstrap_session(*, fetch_remote: bool = True) -> None:
+    try:
+        from .assets import ensure_user_library
+
+        ensure_user_library(bpy.context)
+    except Exception:
+        pass
+    try:
+        if _hydrate_library_from_cache(bpy.context):
+            _redraw_view3d(bpy.context)
+    except Exception:
+        pass
+    if fetch_remote:
+        _start_background_library_refresh(bpy.context)
+
+
+def _startup_bootstrap_timer():
+    _bootstrap_session(fetch_remote=True)
+    return None
+
+
+@persistent
+def _on_load_post(_dummy):
+    try:
+        bpy.app.timers.register(_startup_bootstrap_timer, first_interval=0.1)
+    except Exception:
+        _bootstrap_session(fetch_remote=True)
 
 
 def _import_product_at(context, product_id: str, location) -> str:
@@ -295,7 +514,15 @@ class PAV_PG_product(PropertyGroup):
 
 
 def _on_tab_change(self, context):
-    if getattr(self, "tab", "") != "LIST":
+    tab = getattr(self, "tab", "")
+    if tab == "LIBRARY":
+        try:
+            _hydrate_library_from_cache(context)
+            _start_background_library_refresh(context)
+        except Exception:
+            pass
+        return
+    if tab != "LIST":
         return
     if not getattr(self, "stripe_connected", False):
         self.listing_price = 0.0
@@ -427,15 +654,17 @@ class PAV_UL_products(UIList):
         preview = _preview_path(context, item.product_id)
         icon_value = thumbs.icon_id(item.product_id, preview)
         if icon_value:
-            row.label(text="", icon_value=icon_value)
+            row.label(text=item.title or "Untitled", icon_value=icon_value)
         else:
-            row.label(text="", icon="MESH_CUBE")
+            row.label(text=item.title or "Untitled", icon="MESH_CUBE")
         if item.owned:
-            op = row.operator("pav.drag_import", text=item.title or "Untitled", emboss=False)
-            op.product_id = item.product_id
-            op.title = item.title
+            actions = row.row(align=True)
+            op_imp = actions.operator("pav.import_product", text="", icon="IMPORT", emboss=False)
+            op_imp.product_id = item.product_id
+            op_place = actions.operator("pav.drag_import", text="", icon="CURSOR", emboss=False)
+            op_place.product_id = item.product_id
+            op_place.title = item.title
         else:
-            row.label(text=item.title or "Untitled")
             if item.status:
                 row.label(text=item.status)
             else:
@@ -534,6 +763,7 @@ class PAV_OT_login(Operator):
         prefs.set_token(token)
         self._cleanup(context)
         bpy.ops.pav.refresh_account()
+        _start_background_library_refresh(context, force=True)
         self.report({"INFO"}, f"Signed in as {payload.get('username') or 'user'}.")
         return {"FINISHED"}
 
@@ -558,6 +788,10 @@ class PAV_OT_logout(Operator):
             except AddonAPIError:
                 pass
         prefs.clear_token()
+        try:
+            clear_library_cache(_resolve_download_dir(context))
+        except Exception:
+            pass
         wm = context.window_manager
         wm.pav_browse.clear()
         wm.pav_library.clear()
@@ -651,12 +885,31 @@ class PAV_OT_refresh_library(Operator):
         except AddonAPIError as exc:
             _report_api(self, exc)
             return {"CANCELLED"}
+        purchases = data.get("purchases") or []
         _fill_products(
             context.window_manager.pav_library,
-            data.get("purchases") or [],
+            purchases,
             owned_default=True,
             wm=context.window_manager,
         )
+        try:
+            root = _resolve_download_dir(context)
+            save_library_cache(root, purchases)
+            client = _client(context)
+
+            def _fetch_thumbs():
+                if _download_missing_previews(client, root, purchases):
+                    try:
+                        bpy.app.timers.register(
+                            lambda: (_redraw_view3d(bpy.context), None)[1],
+                            first_interval=0.0,
+                        )
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_fetch_thumbs, daemon=True).start()
+        except Exception:
+            pass
         context.window_manager.pav.status_message = (
             f"{data.get('total', len(context.window_manager.pav_library))} purchase(s)"
         )
@@ -733,26 +986,30 @@ class PAV_OT_open_listing(Operator):
 class PAV_OT_import_product(Operator):
     bl_idname = "pav.import_product"
     bl_label = "Import into scene"
-    bl_description = "Download a purchased asset and append it at the 3D cursor"
+    bl_description = "Download a purchased asset and place it at the 3D cursor"
     bl_options = {"REGISTER", "UNDO"}
 
     source: EnumProperty(
         items=(("BROWSE", "Browse", ""), ("LIBRARY", "Library", "")),
         default="LIBRARY",
     )
+    product_id: StringProperty(default="", options={"SKIP_SAVE"})
 
     def execute(self, context):
         wm = context.window_manager
-        item = (
-            _active_product(wm.pav_library, wm.pav.library_index)
-            if self.source == "LIBRARY"
-            else _active_product(wm.pav_browse, wm.pav.browse_index)
-        )
-        if item is None or not item.product_id:
+        pid = (self.product_id or "").strip()
+        if not pid:
+            item = (
+                _active_product(wm.pav_library, wm.pav.library_index)
+                if self.source == "LIBRARY"
+                else _active_product(wm.pav_browse, wm.pav.browse_index)
+            )
+            pid = item.product_id if item is not None else ""
+        if not pid:
             self.report({"ERROR"}, "Select a purchased product first.")
             return {"CANCELLED"}
         try:
-            message = _import_product_at(context, item.product_id, context.scene.cursor.location.copy())
+            message = _import_product_at(context, pid, context.scene.cursor.location.copy())
         except AddonAPIError as exc:
             _report_api(self, exc)
             return {"CANCELLED"}
@@ -766,12 +1023,12 @@ class PAV_OT_import_product(Operator):
 
 class PAV_OT_drag_import(Operator):
     bl_idname = "pav.drag_import"
-    bl_label = "Drag into scene"
-    bl_description = "Press and drag a purchased asset into the 3D view, then release to drop it"
+    bl_label = "Place in Viewport"
+    bl_description = "Click anywhere in the 3D View to place this asset on a surface or at the cursor"
     bl_options = {"REGISTER", "UNDO"}
 
-    product_id: StringProperty()
-    title: StringProperty()
+    product_id: StringProperty(default="", options={"SKIP_SAVE"})
+    title: StringProperty(default="", options={"SKIP_SAVE"})
 
     _handle = None
 
@@ -785,10 +1042,10 @@ class PAV_OT_drag_import(Operator):
         blf.size(font_id, 18)
         blf.color(font_id, 1.0, 1.0, 1.0, 1.0)
         blf.position(font_id, 24, 48, 0)
-        blf.draw(font_id, f"Drop “{label}” into the scene")
+        blf.draw(font_id, f"Click in 3D View to place “{label}”")
         blf.size(font_id, 12)
         blf.position(font_id, 24, 30, 0)
-        blf.draw(font_id, "Release over the viewport  ·  Esc to cancel")
+        blf.draw(font_id, "Left-click to place  ·  Enter for 3D cursor  ·  Right-click / Esc to cancel")
 
     def invoke(self, context, event):
         if not self.product_id:
@@ -800,9 +1057,11 @@ class PAV_OT_drag_import(Operator):
                 return {"CANCELLED"}
             self.product_id = item.product_id
             self.title = item.title
-        context.window.cursor_modal_set("SCROLL_XY")
+        context.window.cursor_modal_set("CROSSHAIR")
         try:
-            context.workspace.status_text_set(f"Drop “{self.title or 'asset'}” into the 3D view")
+            context.workspace.status_text_set(
+                f"Left-click in 3D View to place “{self.title or 'asset'}” · Enter for 3D cursor · Esc to cancel"
+            )
         except Exception:
             pass
         self._handle = bpy.types.SpaceView3D.draw_handler_add(
@@ -812,30 +1071,39 @@ class PAV_OT_drag_import(Operator):
         _redraw_view3d(context)
         return {"RUNNING_MODAL"}
 
+    def _finish_at(self, context, location):
+        try:
+            message = _import_product_at(context, self.product_id, location)
+        except AddonAPIError as exc:
+            self._cleanup(context)
+            _report_api(self, exc)
+            return {"CANCELLED"}
+        except Exception as exc:
+            self._cleanup(context)
+            self.report({"ERROR"}, f"Import failed: {exc}")
+            return {"CANCELLED"}
+        context.window_manager.pav.status_message = message
+        self._cleanup(context)
+        self.report({"INFO"}, message)
+        return {"FINISHED"}
+
     def modal(self, context, event):
         if event.type in {"RIGHTMOUSE", "ESC"}:
             self._cleanup(context)
-            self.report({"INFO"}, "Drop cancelled.")
+            self.report({"INFO"}, "Placement cancelled.")
             return {"CANCELLED"}
+        if event.type in {"RET", "NUMPAD_ENTER", "SPACE"} and event.value == "PRESS":
+            return self._finish_at(context, context.scene.cursor.location.copy())
         if event.type == "MOUSEMOVE":
             _redraw_view3d(context)
             return {"RUNNING_MODAL"}
-        if event.type == "LEFTMOUSE" and event.value == "RELEASE":
-            location = _drop_location(context, event)
-            try:
-                message = _import_product_at(context, self.product_id, location)
-            except AddonAPIError as exc:
+        if event.type == "LEFTMOUSE" and event.value == "PRESS":
+            _window, area, region = _region_under_mouse(context, event)
+            if area is None or area.type != "VIEW_3D" or region is None or region.type != "WINDOW":
                 self._cleanup(context)
-                _report_api(self, exc)
+                self.report({"INFO"}, "Placement cancelled.")
                 return {"CANCELLED"}
-            except Exception as exc:
-                self._cleanup(context)
-                self.report({"ERROR"}, f"Import failed: {exc}")
-                return {"CANCELLED"}
-            context.window_manager.pav.status_message = message
-            self._cleanup(context)
-            self.report({"INFO"}, message)
-            return {"FINISHED"}
+            return self._finish_at(context, _drop_location(context, event))
         return {"RUNNING_MODAL"}
 
     def execute(self, context):
@@ -1527,7 +1795,9 @@ class PAV_OT_sync_asset_browser(Operator):
             except AddonAPIError as exc:
                 _report_api(self, exc)
                 return {"CANCELLED"}
-            _fill_products(wm.pav_library, data.get("purchases") or [], owned_default=True, wm=wm)
+            purchases = data.get("purchases") or []
+            _fill_products(wm.pav_library, purchases, owned_default=True, wm=wm)
+            save_library_cache(library_root(context), purchases)
             items = list(wm.pav_library)
         if not items:
             self.report({"WARNING"}, "No purchases to sync.")
@@ -1577,6 +1847,7 @@ class PAV_OT_sync_asset_browser(Operator):
                             saved = client.download_product(
                                 job["product_id"], os.path.join(dest_dir, "download.bin")
                             )
+                        preview_arg = preview_path if os.path.isfile(preview_path) else ""
                         if saved and saved.lower().endswith(".blend"):
                             if run_mark_blend(
                                 blender_bin,
@@ -1584,13 +1855,34 @@ class PAV_OT_sync_asset_browser(Operator):
                                 saved,
                                 title=job["title"],
                                 author=job["author"],
-                                preview_path=preview_path if os.path.isfile(preview_path) else "",
+                                preview_path=preview_arg,
                             ):
                                 indexed += 1
                             else:
                                 failed += 1
                         elif saved and saved.lower().endswith(".zip"):
-                            indexed += 1
+                            extract_dir = saved + "_extracted"
+                            safe_extract_zip(saved, extract_dir)
+                            blends = []
+                            for walk_root, _dirs, files in os.walk(extract_dir):
+                                for name in files:
+                                    if name.lower().endswith(".blend"):
+                                        blends.append(os.path.join(walk_root, name))
+                            marked_any = False
+                            for blend_file in blends:
+                                if run_mark_blend(
+                                    blender_bin,
+                                    script,
+                                    blend_file,
+                                    title=job["title"],
+                                    author=job["author"],
+                                    preview_path=preview_arg,
+                                ):
+                                    marked_any = True
+                            if marked_any:
+                                indexed += 1
+                            else:
+                                failed += 1
                     except Exception:
                         failed += 1
                     self._sync["indexed"] = indexed
@@ -1725,9 +2017,22 @@ def register():
     bpy.types.VIEW3D_HT_header.append(_draw_view3d_header)
     bpy.types.TOPBAR_MT_file_import.append(_draw_file_import)
     bpy.types.VIEW3D_MT_add.append(_draw_add_menu)
+    if _on_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load_post)
+    try:
+        bpy.app.timers.register(_startup_bootstrap_timer, first_interval=0.2)
+    except Exception:
+        pass
 
 
 def unregister():
+    try:
+        if bpy.app.timers.is_registered(_startup_bootstrap_timer):
+            bpy.app.timers.unregister(_startup_bootstrap_timer)
+    except Exception:
+        pass
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
     bpy.types.VIEW3D_MT_add.remove(_draw_add_menu)
     bpy.types.TOPBAR_MT_file_import.remove(_draw_file_import)
     bpy.types.VIEW3D_HT_header.remove(_draw_view3d_header)

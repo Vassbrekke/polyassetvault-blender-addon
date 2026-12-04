@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PolyAssetVault",
     "author": "Vassbrekke AS",
-    "version": (0, 3, 9),
+    "version": (0, 3, 10),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar / Header PAV / Asset Shelf / File > Import",
     "description": "Browse, buy, import, and list 3D assets on the PolyAssetVault marketplace",
@@ -41,10 +41,6 @@ def register():
     operators.register()
     ui.register()
     assets.register()
-    try:
-        assets.ensure_user_library()
-    except Exception:
-        pass
 
 
 def unregister():

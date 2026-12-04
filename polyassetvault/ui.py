@@ -91,7 +91,8 @@ class PAV_PT_main(Panel):
             "browse_index",
             rows=8,
         )
-        item = context.window_manager.pav_browse[state.browse_index] if context.window_manager.pav_browse else None
+        browse_items = context.window_manager.pav_browse
+        item = browse_items[min(max(state.browse_index, 0), len(browse_items) - 1)] if browse_items else None
         if item:
             from . import thumbs
             from .operators import _preview_path
@@ -105,9 +106,12 @@ class PAV_PT_main(Panel):
                 box.label(text=item.short_description)
             row = box.row(align=True)
             if item.owned:
-                op = row.operator("pav.drag_import", text="Drag into scene", icon="IMPORT")
-                op.product_id = item.product_id
-                op.title = item.title
+                imp = row.operator("pav.import_product", text="Import", icon="IMPORT")
+                imp.source = "BROWSE"
+                imp.product_id = item.product_id
+                place = row.operator("pav.drag_import", text="Place in View", icon="CURSOR")
+                place.product_id = item.product_id
+                place.title = item.title
             else:
                 op = row.operator("pav.buy", icon="URL")
                 op.source = "BROWSE"
@@ -117,7 +121,7 @@ class PAV_PT_main(Panel):
             layout.label(text="Sign in on the Account tab first.")
             return
         state = context.window_manager.pav
-        layout.label(text="Drag a purchased row into the 3D view, or sync to the Asset Browser.")
+        layout.label(text="Import or Place below, or drag from Asset Shelf / Asset Browser.")
         layout.prop(state, "import_mode", expand=True)
         row = layout.row(align=True)
         row.operator("pav.refresh_library", icon="FILE_REFRESH")
@@ -148,10 +152,13 @@ class PAV_PT_main(Panel):
             if item.author:
                 box.label(text=item.author)
             row = layout.row(align=True)
-            drag = row.operator("pav.drag_import", text="Drag into scene", icon="IMPORT")
-            drag.product_id = item.product_id
-            drag.title = item.title
-            op_buy = row.operator("pav.buy", text="Open on site", icon="URL")
+            imp = row.operator("pav.import_product", text="Import", icon="IMPORT")
+            imp.source = "LIBRARY"
+            imp.product_id = item.product_id
+            place = row.operator("pav.drag_import", text="Place in View", icon="CURSOR")
+            place.product_id = item.product_id
+            place.title = item.title
+            op_buy = layout.operator("pav.buy", text="Open on site", icon="URL")
             op_buy.source = "LIBRARY"
 
     def _draw_list(self, layout, context, signed_in):

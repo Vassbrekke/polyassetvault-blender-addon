@@ -662,6 +662,46 @@ class ApiTests(unittest.TestCase):
             if old is not None:
                 os.environ["POLYASSETVAULT_DEV"] = old
 
+    def test_library_cache_roundtrip_sanitizes_and_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = api.save_library_cache(
+                tmp,
+                [
+                    {
+                        "productId": "p1",
+                        "title": "Skateboard",
+                        "author": "studio",
+                        "thumbnail": "/api/images/1",
+                        "price": 10,
+                        "deviceToken": "secret-should-not-save",
+                    },
+                    {"title": "Missing ID"},
+                ],
+            )
+            self.assertTrue(ok)
+            loaded = api.load_library_cache(tmp)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["productId"], "p1")
+            self.assertEqual(loaded[0]["title"], "Skateboard")
+            self.assertTrue(loaded[0]["owned"])
+            self.assertNotIn("deviceToken", loaded[0])
+
+            api.clear_library_cache(tmp)
+            self.assertEqual(api.load_library_cache(tmp), [])
+
+            cache_path = Path(tmp) / api.LIBRARY_CACHE_FILENAME
+            cache_path.write_text("{not valid json")
+            self.assertEqual(api.load_library_cache(tmp), [])
+            cache_path.unlink()
+
+            secret = Path(tmp) / "secret.json"
+            secret.write_text('[{"productId": "leak"}]')
+            os.symlink(secret, cache_path)
+            self.assertEqual(api.load_library_cache(tmp), [])
+            self.assertFalse(api.save_library_cache(tmp, [{"productId": "p2"}]))
+            api.clear_library_cache(tmp)
+            self.assertTrue(secret.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

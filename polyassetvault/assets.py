@@ -16,6 +16,22 @@ from .prefs import get_prefs
 
 CATALOG_FILENAME = "blender_assets.cats.txt"
 INDEX_SUFFIX = ".pavindex"
+INDEX_VERSION = "v2"
+
+
+def _norm_path(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path)) if path else ""
+
+
+def _default_library_root() -> str:
+    try:
+        root = bpy.utils.user_resource("DATAFILES", path="polyassetvault/library")
+    except Exception:
+        root = ""
+    if not root:
+        root = os.path.join(os.path.expanduser("~"), "PolyAssetVaultLibrary")
+    os.makedirs(root, exist_ok=True)
+    return root
 
 
 def library_root(context=None) -> str:
@@ -23,16 +39,13 @@ def library_root(context=None) -> str:
     raw = (prefs.download_dir or "").strip()
     defaultish = raw in {"", "//polyassetvault_library/", "//polyassetvault_library"}
     if defaultish:
-        try:
-            root = bpy.utils.user_resource("DATAFILES", path="polyassetvault/library")
-        except Exception:
-            root = ""
-        if not root:
-            root = os.path.join(os.path.expanduser("~"), "PolyAssetVaultLibrary")
-        os.makedirs(root, exist_ok=True)
-        return root
+        return _default_library_root()
     if raw.startswith("//"):
-        return bpy.path.abspath(raw)
+        if not getattr(bpy.data, "filepath", ""):
+            return _default_library_root()
+        path = os.path.abspath(bpy.path.abspath(raw))
+        os.makedirs(path, exist_ok=True)
+        return path
     path = os.path.abspath(os.path.expanduser(raw))
     os.makedirs(path, exist_ok=True)
     return path
@@ -60,13 +73,20 @@ def ensure_user_library(context=None) -> str:
     root = library_root(ctx)
     ensure_catalog_file(root)
     libs = ctx.preferences.filepaths.asset_libraries
-    norm = os.path.normpath(root)
+    norm = _norm_path(root)
     for lib in libs:
-        lib_path = os.path.normpath(bpy.path.abspath(lib.path) if lib.path else "")
+        lib_path = _norm_path(bpy.path.abspath(lib.path) if lib.path else "")
         if lib.name == LIBRARY_NAME or lib_path == norm:
+            changed = (lib.name != LIBRARY_NAME) or (lib_path != norm)
             lib.name = LIBRARY_NAME
             lib.path = root
-            _set_import_method(lib)
+            if _set_import_method(lib):
+                changed = True
+            if changed and not getattr(bpy.app, "background", False):
+                try:
+                    bpy.ops.wm.save_userpref()
+                except Exception:
+                    pass
             return root
     lib = None
     if hasattr(libs, "new"):
@@ -81,22 +101,27 @@ def ensure_user_library(context=None) -> str:
         lib.name = LIBRARY_NAME
         lib.path = root
     _set_import_method(lib)
-    try:
-        bpy.ops.wm.save_userpref()
-    except Exception:
-        pass
+    if not getattr(bpy.app, "background", False):
+        try:
+            bpy.ops.wm.save_userpref()
+        except Exception:
+            pass
     return root
 
 
-def _set_import_method(lib) -> None:
+def _set_import_method(lib) -> bool:
     if not hasattr(lib, "import_method"):
-        return
-    for value in ("APPEND", "APPEND_REUSE", "PACK"):
+        return False
+    current = getattr(lib, "import_method", "")
+    for value in ("APPEND", "APPEND_REUSE"):
+        if current == value:
+            return False
         try:
             lib.import_method = value
-            return
+            return True
         except (TypeError, ValueError):
             continue
+    return False
 
 
 def refresh_asset_ui(context=None) -> None:
@@ -116,13 +141,20 @@ def index_stamp(path: str) -> str:
 
 
 def is_indexed(path: str) -> bool:
-    return os.path.isfile(index_stamp(path))
+    stamp = index_stamp(path)
+    if not os.path.isfile(stamp):
+        return False
+    try:
+        with open(stamp, "r", encoding="utf-8") as handle:
+            return handle.read(32).strip() == INDEX_VERSION
+    except OSError:
+        return False
 
 
 def mark_stamp(path: str) -> None:
     try:
         with open(index_stamp(path), "w", encoding="utf-8") as handle:
-            handle.write("ok\n")
+            handle.write(INDEX_VERSION + "\n")
     except OSError:
         pass
 
@@ -224,19 +256,69 @@ def show_asset_shelf(context) -> int:
     return shown
 
 
+def _configure_asset_browser_area(area) -> None:
+    space = getattr(area, "spaces", None)
+    space = space.active if space else None
+    params = getattr(space, "params", None)
+    if params is None:
+        return
+    if hasattr(params, "asset_library_reference"):
+        try:
+            params.asset_library_reference = LIBRARY_NAME
+        except (TypeError, ValueError):
+            pass
+    if hasattr(params, "import_method"):
+        for value in ("APPEND", "APPEND_REUSE", "FOLLOW_PREFS"):
+            try:
+                params.import_method = value
+                break
+            except (TypeError, ValueError):
+                continue
+
+
 def open_asset_browser_area(context) -> bool:
     screen = context.screen
-    preferred = ("TEXT_EDITOR", "CONSOLE", "INFO", "NODE_EDITOR")
-    for want in preferred:
-        for area in screen.areas:
-            if area.type == want or area.ui_type == want:
-                area.ui_type = "ASSETS"
-                return True
+    target = None
     for area in screen.areas:
-        if area.type not in {"VIEW_3D", "PROPERTIES", "OUTLINER", "STATUSBAR"}:
-            area.ui_type = "ASSETS"
-            return True
-    return False
+        if area.ui_type == "ASSETS":
+            target = area
+            break
+    if target is None:
+        preferred = ("TEXT_EDITOR", "CONSOLE", "INFO", "NODE_EDITOR")
+        for want in preferred:
+            for area in screen.areas:
+                if area.type == want or area.ui_type == want:
+                    area.ui_type = "ASSETS"
+                    target = area
+                    break
+            if target is not None:
+                break
+    if target is None:
+        for area in screen.areas:
+            if area.type not in {"VIEW_3D", "PROPERTIES", "OUTLINER", "STATUSBAR"}:
+                area.ui_type = "ASSETS"
+                target = area
+                break
+    if target is None:
+        return False
+    _configure_asset_browser_area(target)
+
+    def _deferred():
+        try:
+            for window in bpy.context.window_manager.windows:
+                for area in window.screen.areas:
+                    if area.ui_type == "ASSETS":
+                        _configure_asset_browser_area(area)
+                        area.tag_redraw()
+        except Exception:
+            pass
+        return None
+
+    try:
+        bpy.app.timers.register(_deferred, first_interval=0.05)
+    except Exception:
+        pass
+    return True
 
 
 class VIEW3D_AST_polyassetvault(bpy.types.AssetShelf):
@@ -256,10 +338,11 @@ class VIEW3D_AST_polyassetvault(bpy.types.AssetShelf):
         if id_type not in {"OBJECT", "COLLECTION"}:
             return False
         try:
-            root = os.path.normpath(library_root())
+            root = _norm_path(library_root())
         except Exception:
             return True
-        lib_path = os.path.normpath(getattr(asset, "full_library_path", "") or getattr(asset, "full_path", "") or "")
+        raw_lib = getattr(asset, "full_library_path", "") or getattr(asset, "full_path", "") or ""
+        lib_path = _norm_path(raw_lib)
         if not lib_path:
             return True
         return lib_path == root or lib_path.startswith(root + os.sep)

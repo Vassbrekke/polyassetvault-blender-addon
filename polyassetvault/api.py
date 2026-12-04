@@ -15,13 +15,14 @@ import urllib.request
 import zipfile
 from typing import Any, Iterable, Mapping, Optional
 
-ADDON_VERSION = "0.3.9"
+ADDON_VERSION = "0.3.10"
 USER_AGENT = f"PolyAssetVault-Blender/{ADDON_VERSION}"
 DEFAULT_TIMEOUT = 30
 TRANSFER_TIMEOUT = 300
 LIBRARY_NAME = "PolyAssetVault"
 CATALOG_UUID = "7c2e9a10-4f3b-4c8d-9e21-00c0ffee0001"
 PREVIEW_FILENAME = "preview.png"
+LIBRARY_CACHE_FILENAME = "library_cache.json"
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
@@ -1515,6 +1516,77 @@ def product_cache_dir(download_dir: str, product_id: str) -> str:
 
 def preview_file(cache_dir: str) -> str:
     return os.path.join(cache_dir, PREVIEW_FILENAME)
+
+
+_LIBRARY_CACHE_KEYS = (
+    "productId",
+    "title",
+    "author",
+    "shortDescription",
+    "category",
+    "currency",
+    "price",
+    "owned",
+    "status",
+    "thumbnail",
+)
+
+
+def _library_cache_path(download_dir: str) -> Optional[str]:
+    if not download_dir:
+        return None
+    return path_within(download_dir, LIBRARY_CACHE_FILENAME)
+
+
+def save_library_cache(download_dir: str, products: Iterable[Mapping[str, Any]]) -> bool:
+    path = _library_cache_path(download_dir)
+    if path is None:
+        return False
+    rows: list[dict[str, Any]] = []
+    for product in products or []:
+        if not isinstance(product, Mapping):
+            continue
+        pid = str(product.get("productId") or "").strip()
+        if not pid:
+            continue
+        row = {key: product.get(key) for key in _LIBRARY_CACHE_KEYS if key in product}
+        row["productId"] = pid
+        row["owned"] = True
+        rows.append(row)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with _open_replace_file(path) as handle:
+            handle.write(json.dumps(rows, ensure_ascii=False).encode("utf-8"))
+        return True
+    except (OSError, AddonAPIError, TypeError, ValueError):
+        return False
+
+
+def load_library_cache(download_dir: str) -> list[dict[str, Any]]:
+    path = _library_cache_path(download_dir)
+    if path is None or os.path.islink(path) or not os.path.isfile(path):
+        return []
+    try:
+        if os.path.getsize(path) > MAX_JSON_BYTES:
+            return []
+        with open(path, "rb") as handle:
+            data = json.loads(handle.read(MAX_JSON_BYTES + 1).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict) or not str(item.get("productId") or "").strip():
+            continue
+        out.append({key: item.get(key) for key in _LIBRARY_CACHE_KEYS if key in item})
+    return out
+
+
+def clear_library_cache(download_dir: str) -> None:
+    path = _library_cache_path(download_dir)
+    if path and not os.path.islink(path):
+        _unlink_quiet(path)
 
 
 def find_cached_asset(cache_dir: str) -> Optional[str]:
