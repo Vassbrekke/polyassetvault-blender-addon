@@ -24,7 +24,7 @@ Use the zip from Releases. Do not install a random folder copy from a clone unle
 
 ### Update
 
-On the **Account** tab, **Check for update** asks GitHub Releases for a newer zip. If one exists, **Install update** downloads that official file and installs it. Restart Blender afterwards.
+On the **Account** tab, **Check for update** asks GitHub Releases for a newer zip. If one exists, **Install update** appears, downloads that official file, and installs it. Restart Blender afterwards.
 
 If automatic install fails (Windows often locks files that are in use), quit Blender, install the newer zip from [Releases](https://github.com/Vassbrekke/polyassetvault-blender-addon/releases), or delete the previous install first:
 
@@ -43,7 +43,7 @@ Use your Blender version in that path (`4.2`, `5.2`, …). Confirm **Addon versi
 | Place | What it does |
 | --- | --- |
 | **3D View → N → PolyAssetVault** | Account, Browse, Library, List |
-| **PAV** in the 3D View header | Shortcuts for sign-in, browse, library, list, shelf |
+| **PAV** in the 3D View header | Opens the matching sidebar tab, plus shelf and Asset Browser |
 | **Add → PolyAssetVault** | Opens the Asset Shelf |
 | **File → Import → PolyAssetVault Library** | Opens your purchased library |
 | **Asset Shelf** (bottom of the 3D View) | Thumbnail strip — drag into the scene |
@@ -67,7 +67,7 @@ Payouts for paid listings are connected on the website (Stripe), not in the addo
 
 ## Browse and buy
 
-1. **Browse** — search and filter the catalog.
+1. **Browse** — the catalog loads when you open the tab. Search and filter as needed.
 2. **Buy** opens the product page in your browser. Pay there.
 3. Come back to Blender, open **Library**, and refresh.
 
@@ -94,8 +94,8 @@ Select the objects you want to list (or switch to **Entire file**).
 
 1. Open the **List** tab — empty fields fill from the selection.
 2. **Fill from scene** if you want a fresh read (title, tags, polys, size, UVs, PBR, rig, animation, engine, category).
-3. Frame the asset. **Capture thumbnail** (3D Viewport or Camera render) or **Pick thumbnail**. You should see the PNG in the panel. Capture again after switching Viewport / Camera.
-4. Optional: **Generate 3D preview** to export a `.glb` for the website 3D viewer. Skip this if you only want the `.blend`.
+3. Frame the asset. **Capture** (3D Viewport or Camera render) or **Pick image**. You should see the PNG in the panel. Capture always takes a new picture; Pick image is the file path.
+4. Optional: open **Scene details and 3D preview**, then **Generate 3D preview** to export a `.glb` for the website 3D viewer. Skip this if you only want the `.blend`.
 5. Set **price**, **license**, and **Draft / Published**. Draft is the safe default. Price is free (`0`) or at least `1.00`.
 6. Paid listings require Stripe payouts connected on the website. Without Stripe, the addon only allows free listings.
 7. Use **Existing tags** or the suggestion chips so spellings match the catalog.
@@ -144,7 +144,7 @@ Capture or pick a PNG *before* upload. If the first file is the `.blend`, the si
 Use **Entire file** if Selected export is empty.
 
 **Listing has no 3D viewer on the site.**  
-Click **Generate 3D preview** on the List tab before **Upload listing**, or add a GLB under Preview on the website.
+On the List tab, open **Scene details and 3D preview**, click **Generate 3D preview**, then **Upload listing**. Or add a GLB under Preview on the website.
 
 **Could not write a PNG thumbnail / FFmpeg error.**  
 Use 0.3.5 or newer. Capture still works when the scene is set to video output.

@@ -401,6 +401,16 @@ class ApiTests(unittest.TestCase):
         self.assertIn("import bpy.utils.previews as previews", text)
         self.assertIn("_pcoll = previews.new()", text)
 
+    def test_asset_shelf_shows_objects_and_collections(self):
+        text = (ROOT / "assets.py").read_text()
+        self.assertIn("filter_object = True", text)
+        self.assertIn("filter_group = True", text)
+        self.assertIn("is_property_readonly", text)
+
+    def test_capture_thumbnail_ignores_picked_file_source(self):
+        text = (ROOT / "operators.py").read_text()
+        self.assertIn('source = "CAMERA" if state.listing_thumb_source == "CAMERA" else "VIEWPORT"', text)
+
     def test_addon_versions_match(self):
         script = Path(__file__).resolve().parents[1] / ".github" / "scripts" / "read_version.py"
         version = subprocess.check_output([sys.executable, str(script)], text=True).strip()

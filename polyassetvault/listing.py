@@ -565,10 +565,20 @@ def write_thumbnail(context, dest: str, source: str = "VIEWPORT", custom: str = 
     old_y = render.resolution_y
     old_pct = render.resolution_percentage
     old_ext = render.use_file_extension
+    old_engine = render.engine
+    wrote = False
     try:
         if source == "FILE" and custom:
             if _copy_as_png(custom, dest):
                 return dest
+            return ""
+        if source == "CAMERA" and scene.camera is None:
+            return ""
+        if os.path.isfile(dest):
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
         render.filepath = dest
         _force_still_png(image_settings)
         render.resolution_x = 1024
@@ -596,15 +606,25 @@ def write_thumbnail(context, dest: str, source: str = "VIEWPORT", custom: str = 
                         bpy.ops.render.opengl(write_still=True)
                     except Exception:
                         pass
+        captured = is_png_file(dest) or _save_render_result(dest)
+        if not captured:
+            try:
+                render.engine = "BLENDER_WORKBENCH"
+                bpy.ops.render.render(write_still=True)
+            except Exception:
+                pass
         if _save_render_result(dest):
+            wrote = True
             return dest
         found = _resolve_written_png(dest)
         if found:
             if os.path.abspath(found) != os.path.abspath(dest):
                 shutil.copy2(found, dest)
             if is_png_file(dest):
+                wrote = True
                 return dest
         if custom and _copy_as_png(custom, dest):
+            wrote = True
             return dest
     except Exception:
         pass
@@ -615,7 +635,11 @@ def write_thumbnail(context, dest: str, source: str = "VIEWPORT", custom: str = 
         render.resolution_y = old_y
         render.resolution_percentage = old_pct
         render.use_file_extension = old_ext
-    return dest if is_png_file(dest) else ""
+        try:
+            render.engine = old_engine
+        except (TypeError, ValueError):
+            pass
+    return dest if wrote and is_png_file(dest) else ""
 
 
 def file_size_label(path: str) -> str:

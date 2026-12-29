@@ -68,8 +68,10 @@ class PAV_AddonPreferences(AddonPreferences):
         row.label(text=f"Addon version {ADDON_VERSION}")
         if self.get_token():
             row.label(text="Signed in", icon="USER")
+            row.operator("pav.logout", icon="QUIT", text="Sign out")
         else:
             row.label(text="Not signed in", icon="QUESTION")
+            layout.operator("pav.login", icon="URL", text="Sign in with browser")
         row = layout.row(align=True)
         row.operator("pav.check_update", icon="FILE_REFRESH")
         row.operator("pav.install_update", icon="IMPORT")

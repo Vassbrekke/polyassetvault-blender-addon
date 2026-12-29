@@ -242,17 +242,68 @@ def index_local_file(filepath: str, title: str = "", author: str = "") -> int:
     return marked
 
 
-def show_asset_shelf(context) -> int:
+_SHELF_RETRY_MAX = 8
+
+
+def _shelf_writable(space) -> bool:
+    if not hasattr(space, "show_region_asset_shelf"):
+        return False
+    try:
+        return not space.is_property_readonly("show_region_asset_shelf")
+    except Exception:
+        return True
+
+
+def _select_shelf_library(context) -> None:
+    shelf = getattr(context, "asset_shelf", None)
+    if shelf is None or not hasattr(shelf, "asset_library_reference"):
+        return
+    for value in (LIBRARY_NAME, "CUSTOM", "ALL"):
+        try:
+            shelf.asset_library_reference = value
+            return
+        except (TypeError, ValueError):
+            continue
+
+
+def show_asset_shelf(context, retries: int = _SHELF_RETRY_MAX) -> int:
     shown = 0
+    pending = False
     for window in context.window_manager.windows:
         for area in window.screen.areas:
             if area.type != "VIEW_3D":
                 continue
             space = area.spaces.active
-            if hasattr(space, "show_region_asset_shelf"):
+            if not hasattr(space, "show_region_asset_shelf"):
+                area.tag_redraw()
+                continue
+            if not _shelf_writable(space):
+                pending = True
+                area.tag_redraw()
+                continue
+            try:
                 space.show_region_asset_shelf = True
                 shown += 1
+            except Exception:
+                pending = True
             area.tag_redraw()
+    try:
+        _select_shelf_library(context)
+    except Exception:
+        pass
+    if shown == 0 and pending and retries > 0:
+        def _retry():
+            try:
+                show_asset_shelf(bpy.context, retries=retries - 1)
+            except Exception:
+                pass
+            return None
+
+        try:
+            bpy.app.timers.register(_retry, first_interval=0.15)
+            return 1
+        except Exception:
+            return 0
     return shown
 
 
@@ -263,10 +314,12 @@ def _configure_asset_browser_area(area) -> None:
     if params is None:
         return
     if hasattr(params, "asset_library_reference"):
-        try:
-            params.asset_library_reference = LIBRARY_NAME
-        except (TypeError, ValueError):
-            pass
+        for value in (LIBRARY_NAME, "CUSTOM", "ALL"):
+            try:
+                params.asset_library_reference = value
+                break
+            except (TypeError, ValueError):
+                continue
     if hasattr(params, "import_method"):
         for value in ("APPEND", "APPEND_REUSE", "FOLLOW_PREFS"):
             try:
@@ -327,10 +380,12 @@ class VIEW3D_AST_polyassetvault(bpy.types.AssetShelf):
     bl_space_type = "VIEW_3D"
     bl_options = {"DEFAULT_VISIBLE", "STORE_ENABLED_CATALOGS_IN_PREFERENCES"}
     bl_default_preview_size = 128
+    filter_object = True
+    filter_group = True
 
     @classmethod
     def poll(cls, context):
-        return context.mode in {"OBJECT", "EDIT_MESH", "POSE"}
+        return True
 
     @classmethod
     def asset_poll(cls, asset):

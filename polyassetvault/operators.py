@@ -70,13 +70,48 @@ def _client(context) -> AddonClient:
     )
 
 
-def _report_api(operator, exc: AddonAPIError):
-    if exc.status == 401:
+def _signed_in(context) -> bool:
+    try:
+        return bool(get_prefs(context).get_token())
+    except Exception:
+        return False
+
+
+def _require_signin(operator, context) -> bool:
+    if _signed_in(context):
+        return True
+    operator.report({"ERROR"}, "Sign in on the Account tab first.")
+    return False
+
+
+def _show_sidebar(context) -> None:
+    screen = getattr(context, "screen", None)
+    if screen is None:
+        return
+    for area in screen.areas:
+        if area.type != "VIEW_3D":
+            continue
+        space = area.spaces.active
         try:
-            get_prefs(bpy.context).clear_token()
+            space.show_region_ui = True
         except Exception:
             pass
-        operator.report({"ERROR"}, "Session expired. Sign in again.")
+        area.tag_redraw()
+
+
+def _report_api(operator, exc: AddonAPIError):
+    if exc.status == 401:
+        signed_in = False
+        try:
+            prefs = get_prefs(bpy.context)
+            signed_in = bool(prefs.get_token())
+            prefs.clear_token()
+        except Exception:
+            pass
+        operator.report(
+            {"ERROR"},
+            "Session expired. Sign in again." if signed_in else "Sign in on the Account tab first.",
+        )
         return
     operator.report({"ERROR"}, str(exc))
 
@@ -515,6 +550,36 @@ class PAV_PG_product(PropertyGroup):
 
 def _on_tab_change(self, context):
     tab = getattr(self, "tab", "")
+    if tab == "ACCOUNT":
+        if _signed_in(context) and not getattr(self, "account_loaded", False):
+            def _refresh_account():
+                try:
+                    bpy.ops.pav.refresh_account()
+                except Exception:
+                    pass
+                return None
+
+            try:
+                bpy.app.timers.register(_refresh_account, first_interval=0.05)
+            except Exception:
+                pass
+        return
+    if tab == "BROWSE":
+        if _signed_in(context) and len(getattr(context.window_manager, "pav_browse", [])) == 0:
+            def _browse():
+                try:
+                    wm = bpy.context.window_manager
+                    if wm.pav.tab == "BROWSE" and len(wm.pav_browse) == 0:
+                        bpy.ops.pav.browse()
+                except Exception:
+                    pass
+                return None
+
+            try:
+                bpy.app.timers.register(_browse, first_interval=0.05)
+            except Exception:
+                pass
+        return
     if tab == "LIBRARY":
         try:
             _hydrate_library_from_cache(context)
@@ -524,6 +589,18 @@ def _on_tab_change(self, context):
         return
     if tab != "LIST":
         return
+    if _signed_in(context) and not getattr(self, "account_loaded", False):
+        def _refresh_for_list():
+            try:
+                bpy.ops.pav.refresh_account()
+            except Exception:
+                pass
+            return None
+
+        try:
+            bpy.app.timers.register(_refresh_for_list, first_interval=0.05)
+        except Exception:
+            pass
     if not getattr(self, "stripe_connected", False):
         self.listing_price = 0.0
     try:
@@ -626,6 +703,11 @@ class PAV_PG_state(PropertyGroup):
     listing_video: StringProperty(name="Video preview URL", default="")
     listing_thumb_rev: IntProperty(default=0)
     listing_hint: StringProperty(default="")
+    listing_show_advanced: BoolProperty(
+        name="Show scene details",
+        description="Show polygon count, rig, UVs, and other fields filled from the scene",
+        default=False,
+    )
     status_message: StringProperty(name="Status", default="")
     account_name: StringProperty(default="")
     account_type: StringProperty(default="")
@@ -661,15 +743,15 @@ class PAV_UL_products(UIList):
             actions = row.row(align=True)
             op_imp = actions.operator("pav.import_product", text="", icon="IMPORT", emboss=False)
             op_imp.product_id = item.product_id
+            op_imp.source = "LIBRARY" if active_propname == "library_index" else "BROWSE"
             op_place = actions.operator("pav.drag_import", text="", icon="CURSOR", emboss=False)
             op_place.product_id = item.product_id
             op_place.title = item.title
+        elif item.status:
+            row.label(text=item.status)
         else:
-            if item.status:
-                row.label(text=item.status)
-            else:
-                price = "Free" if item.price <= 0 else f"{item.currency} {item.price:g}"
-                row.label(text=price)
+            price = "Free" if item.price <= 0 else f"{item.currency} {item.price:g}"
+            row.label(text=price)
 
 
 # ── Auth ─────────────────────────────────────────────────────────────────────
@@ -780,6 +862,10 @@ class PAV_OT_logout(Operator):
     bl_idname = "pav.logout"
     bl_label = "Sign out"
 
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
+
     def execute(self, context):
         prefs = get_prefs(context)
         if prefs.get_token():
@@ -819,6 +905,11 @@ def _apply_account_state(state, me) -> None:
 class PAV_OT_refresh_account(Operator):
     bl_idname = "pav.refresh_account"
     bl_label = "Refresh account"
+    bl_description = "Reload your PolyAssetVault account status"
+
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
 
     def execute(self, context):
         state = context.window_manager.pav
@@ -856,6 +947,11 @@ class PAV_OT_open_dashboard(Operator):
 class PAV_OT_browse(Operator):
     bl_idname = "pav.browse"
     bl_label = "Search marketplace"
+    bl_description = "Search the PolyAssetVault catalog"
+
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
 
     def execute(self, context):
         state = context.window_manager.pav
@@ -869,15 +965,39 @@ class PAV_OT_browse(Operator):
         except AddonAPIError as exc:
             _report_api(self, exc)
             return {"CANCELLED"}
-        _fill_products(context.window_manager.pav_browse, data.get("products") or [], wm=context.window_manager)
+        products = data.get("products") or []
+        _fill_products(context.window_manager.pav_browse, products, wm=context.window_manager)
         state.browse_index = 0
+        state.tab = "BROWSE"
         state.status_message = f"{data.get('total', len(context.window_manager.pav_browse))} listing(s)"
+        try:
+            root = _resolve_download_dir(context)
+            client = _client(context)
+
+            def _fetch_thumbs():
+                if _download_missing_previews(client, root, products):
+                    try:
+                        bpy.app.timers.register(
+                            lambda: (_redraw_view3d(bpy.context), None)[1],
+                            first_interval=0.0,
+                        )
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_fetch_thumbs, daemon=True).start()
+        except Exception:
+            pass
         return {"FINISHED"}
 
 
 class PAV_OT_refresh_library(Operator):
     bl_idname = "pav.refresh_library"
     bl_label = "Refresh library"
+    bl_description = "Reload assets you have purchased"
+
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
 
     def execute(self, context):
         try:
@@ -910,6 +1030,7 @@ class PAV_OT_refresh_library(Operator):
             threading.Thread(target=_fetch_thumbs, daemon=True).start()
         except Exception:
             pass
+        context.window_manager.pav.tab = "LIBRARY"
         context.window_manager.pav.status_message = (
             f"{data.get('total', len(context.window_manager.pav_library))} purchase(s)"
         )
@@ -919,6 +1040,11 @@ class PAV_OT_refresh_library(Operator):
 class PAV_OT_refresh_mine(Operator):
     bl_idname = "pav.refresh_mine"
     bl_label = "Refresh my listings"
+    bl_description = "Reload listings you have published"
+
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
 
     def execute(self, context):
         try:
@@ -937,6 +1063,10 @@ class PAV_OT_buy(Operator):
     bl_idname = "pav.buy"
     bl_label = "Buy on PolyAssetVault"
     bl_description = "Open checkout in the browser. Cards never go through Blender."
+
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
 
     source: EnumProperty(
         items=(("BROWSE", "Browse", ""), ("LIBRARY", "Library", "")),
@@ -968,6 +1098,10 @@ class PAV_OT_open_listing(Operator):
     bl_idname = "pav.open_listing"
     bl_label = "Open listing on site"
 
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
+
     def execute(self, context):
         wm = context.window_manager
         item = _active_product(wm.pav_mine, wm.pav.mine_index)
@@ -994,6 +1128,10 @@ class PAV_OT_import_product(Operator):
         default="LIBRARY",
     )
     product_id: StringProperty(default="", options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
 
     def execute(self, context):
         wm = context.window_manager
@@ -1046,6 +1184,10 @@ class PAV_OT_drag_import(Operator):
         blf.size(font_id, 12)
         blf.position(font_id, 24, 30, 0)
         blf.draw(font_id, "Left-click to place  ·  Enter for 3D cursor  ·  Right-click / Esc to cancel")
+
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
 
     def invoke(self, context, event):
         if not self.product_id:
@@ -1109,6 +1251,8 @@ class PAV_OT_drag_import(Operator):
     def execute(self, context):
         if not self.product_id:
             item = _active_product(context.window_manager.pav_library, context.window_manager.pav.library_index)
+            if item is None or not item.product_id:
+                item = _active_product(context.window_manager.pav_browse, context.window_manager.pav.browse_index)
             if item is None or not item.product_id:
                 self.report({"ERROR"}, "Select a purchased product first.")
                 return {"CANCELLED"}
@@ -1252,6 +1396,10 @@ class PAV_OT_list_asset(Operator):
     bl_idname = "pav.list_asset"
     bl_label = "Upload listing"
     bl_description = "Export the selection or this file and create a marketplace listing"
+
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
 
     def invoke(self, context, event):
         return self._begin(context, modal=True)
@@ -1536,10 +1684,15 @@ class PAV_OT_capture_thumbnail(Operator):
 
         state = context.window_manager.pav
         dest = thumb_cache_path(context)
-        written = write_thumbnail(context, dest, state.listing_thumb_source, state.listing_thumb_file)
+        source = "CAMERA" if state.listing_thumb_source == "CAMERA" else "VIEWPORT"
+        if source == "CAMERA" and context.scene.camera is None:
+            self.report({"ERROR"}, "Add a camera, or switch Thumbnail to 3D Viewport.")
+            return {"CANCELLED"}
+        written = write_thumbnail(context, dest, source, "")
         if not written or not is_png_file(written):
             self.report({"ERROR"}, "Could not write a PNG thumbnail. Pick an image file instead.")
             return {"CANCELLED"}
+        state.listing_thumb_source = source
         _set_listing_thumb(context, written)
         self.report({"INFO"}, "Thumbnail captured.")
         return {"FINISHED"}
@@ -1588,6 +1741,7 @@ class PAV_OT_export_listing_glb(Operator):
             self.report({"ERROR"}, "Could not export a GLB. Enable Blender’s glTF exporter and try again.")
             return {"CANCELLED"}
         state.listing_glb_file = written
+        state.status_message = "3D preview ready. It will be sent when you upload."
         _redraw_view3d(context)
         self.report({"INFO"}, "3D preview ready. Upload listing to send it with the .blend.")
         return {"FINISHED"}
@@ -1599,6 +1753,21 @@ class PAV_OT_open_prefs(Operator):
 
     def execute(self, context):
         bpy.ops.screen.userpref_show("INVOKE_DEFAULT")
+        prefs = context.preferences
+        for section in ("EXTENSIONS", "ADDONS"):
+            try:
+                prefs.active_section = section
+                break
+            except (TypeError, ValueError):
+                continue
+        show = getattr(getattr(bpy.ops, "preferences", None), "addon_show", None)
+        if show is not None:
+            try:
+                from .prefs import ADDON_ID
+
+                show(module=ADDON_ID)
+            except Exception:
+                pass
         return {"FINISHED"}
 
 
@@ -1810,11 +1979,15 @@ class PAV_OT_show_asset_shelf(Operator):
         from .assets import ensure_user_library, show_asset_shelf
 
         ensure_user_library(context)
-        shown = show_asset_shelf(context)
+        try:
+            shown = show_asset_shelf(context)
+        except Exception as exc:
+            self.report({"ERROR"}, f"Could not open the Asset Shelf: {exc}")
+            return {"CANCELLED"}
         if not shown:
             self.report({"WARNING"}, "No 3D View to show the Asset Shelf on.")
             return {"CANCELLED"}
-        self.report({"INFO"}, "Asset Shelf is open. Pick library PolyAssetVault if it is not selected.")
+        self.report({"INFO"}, "Asset Shelf is open. Drag a thumbnail into the 3D View.")
         return {"FINISHED"}
 
 
@@ -1834,7 +2007,7 @@ class PAV_OT_open_asset_browser(Operator):
                 "Split an editor, set Editor Type to Asset Browser, then choose library PolyAssetVault.",
             )
             return {"CANCELLED"}
-        self.report({"INFO"}, "Asset Browser opened. Choose library PolyAssetVault in its header.")
+        self.report({"INFO"}, "Asset Browser opened on the PolyAssetVault library.")
         return {"FINISHED"}
 
 
@@ -1842,6 +2015,10 @@ class PAV_OT_sync_asset_browser(Operator):
     bl_idname = "pav.sync_asset_browser"
     bl_label = "Sync to Asset Browser"
     bl_description = "Download purchases and index them so they appear in the Asset Shelf and Asset Browser"
+
+    @classmethod
+    def poll(cls, context):
+        return _signed_in(context)
 
     def invoke(self, context, event):
         return self._start(context)
@@ -2008,20 +2185,49 @@ class PAV_OT_sync_asset_browser(Operator):
             self._timer = None
 
 
+class PAV_OT_show_panel(Operator):
+    bl_idname = "pav.show_panel"
+    bl_label = "Open PolyAssetVault panel"
+    bl_description = "Open the PolyAssetVault sidebar on this tab"
+
+    tab: EnumProperty(
+        items=(
+            ("ACCOUNT", "Account", ""),
+            ("BROWSE", "Browse", ""),
+            ("LIBRARY", "Library", ""),
+            ("LIST", "List", ""),
+        ),
+        default="ACCOUNT",
+    )
+
+    def execute(self, context):
+        context.window_manager.pav.tab = self.tab
+        _show_sidebar(context)
+        return {"FINISHED"}
+
+
 class VIEW3D_MT_pav(Menu):
     bl_label = "PolyAssetVault"
     bl_idname = "VIEW3D_MT_pav"
 
     def draw(self, context):
         layout = self.layout
-        layout.operator("pav.login", icon="URL")
-        layout.operator("pav.browse", icon="VIEWZOOM")
-        layout.operator("pav.refresh_library", icon="FILE_REFRESH")
-        layout.operator("pav.sync_asset_browser", icon="ASSET_MANAGER")
+        signed_in = _signed_in(context)
+        if signed_in:
+            op = layout.operator("pav.show_panel", text="Account", icon="USER")
+            op.tab = "ACCOUNT"
+        else:
+            layout.operator("pav.login", icon="URL")
+        op = layout.operator("pav.show_panel", text="Browse marketplace", icon="VIEWZOOM")
+        op.tab = "BROWSE"
+        op = layout.operator("pav.show_panel", text="Library", icon="ASSET_MANAGER")
+        op.tab = "LIBRARY"
+        layout.operator("pav.sync_asset_browser", icon="FILE_REFRESH")
         layout.operator("pav.show_asset_shelf", icon="DOWNARROW_HLT")
         layout.operator("pav.open_asset_browser", icon="WINDOW")
         layout.separator()
-        layout.operator("pav.list_asset", icon="EXPORT")
+        op = layout.operator("pav.show_panel", text="List this file", icon="EXPORT")
+        op.tab = "LIST"
 
 
 def _draw_view3d_header(self, context):
@@ -2069,6 +2275,7 @@ CLASSES = (
     PAV_OT_show_asset_shelf,
     PAV_OT_open_asset_browser,
     PAV_OT_sync_asset_browser,
+    PAV_OT_show_panel,
     VIEW3D_MT_pav,
 )
 
